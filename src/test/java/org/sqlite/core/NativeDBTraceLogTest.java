@@ -6,6 +6,10 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
@@ -77,10 +81,11 @@ public class NativeDBTraceLogTest {
         appender.start();
         logger.addAppender(appender);
         logger.setLevel(Level.TRACE);
+        Path p = Files.createTempFile("", "");
         try {
             Properties props = new Properties();
             props.setProperty("password", "supersecret");
-            try (Connection conn = DriverManager.getConnection("jdbc:sqlite::memory:", props);
+            try (Connection conn = DriverManager.getConnection("jdbc:sqlite:"+p, props);
                     Statement stat = conn.createStatement()) {
                 stat.execute("pragma rekey = 'othersecret'");
             }
@@ -88,6 +93,7 @@ public class NativeDBTraceLogTest {
             logger.detachAppender(appender);
             logger.setLevel(previousLevel);
             appender.stop();
+            Files.delete(p);
         }
 
         List<String> messages =
