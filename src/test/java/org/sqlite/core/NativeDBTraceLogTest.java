@@ -6,8 +6,6 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-
-import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -85,7 +83,7 @@ public class NativeDBTraceLogTest {
         try {
             Properties props = new Properties();
             props.setProperty("password", "supersecret");
-            try (Connection conn = DriverManager.getConnection("jdbc:sqlite:"+p, props);
+            try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + p, props);
                     Statement stat = conn.createStatement()) {
                 stat.execute("pragma rekey = 'othersecret'");
             }
