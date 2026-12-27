@@ -43,6 +43,7 @@ public abstract class JDBC3ResultSet extends CoreResultSet {
         if (index != null) {
             return index;
         }
+        String[] cols = getColumnNames();
         for (int i = 0; i < cols.length; i++) {
             if (col.equalsIgnoreCase(cols[i])) {
                 return addColumnIndexInCache(col, i + 1);
@@ -178,7 +179,7 @@ public abstract class JDBC3ResultSet extends CoreResultSet {
 
     /** @see java.sql.ResultSet#getBoolean(int) */
     public boolean getBoolean(int col) throws SQLException {
-        return getInt(col) != 0;
+        return getLong(col) != 0;
     }
 
     /** @see java.sql.ResultSet#getBoolean(java.lang.String) */
@@ -203,7 +204,11 @@ public abstract class JDBC3ResultSet extends CoreResultSet {
 
     /** @see java.sql.ResultSet#getByte(int) */
     public byte getByte(int col) throws SQLException {
-        return (byte) getInt(col);
+        long value = safeGetLongCol(col);
+        if (value < Byte.MIN_VALUE || value > Byte.MAX_VALUE) {
+            throw outOfRange(value, "byte");
+        }
+        return (byte) value;
     }
 
     /** @see java.sql.ResultSet#getByte(java.lang.String) */
@@ -328,7 +333,11 @@ public abstract class JDBC3ResultSet extends CoreResultSet {
 
     /** @see java.sql.ResultSet#getInt(int) */
     public int getInt(int col) throws SQLException {
-        return stmt.pointer.safeRunInt((db, ptr) -> db.column_int(ptr, markCol(col)));
+        long value = safeGetLongCol(col);
+        if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) {
+            throw outOfRange(value, "int");
+        }
+        return (int) value;
     }
 
     /** @see java.sql.ResultSet#getInt(java.lang.String) */
@@ -348,7 +357,11 @@ public abstract class JDBC3ResultSet extends CoreResultSet {
 
     /** @see java.sql.ResultSet#getShort(int) */
     public short getShort(int col) throws SQLException {
-        return (short) getInt(col);
+        long value = safeGetLongCol(col);
+        if (value < Short.MIN_VALUE || value > Short.MAX_VALUE) {
+            throw outOfRange(value, "short");
+        }
+        return (short) value;
     }
 
     /** @see java.sql.ResultSet#getShort(java.lang.String) */
@@ -554,17 +567,26 @@ public abstract class JDBC3ResultSet extends CoreResultSet {
     /** Pattern used to extract the column type name from table column definition. */
     protected static final Pattern COLUMN_TYPENAME = Pattern.compile("([^\\(]*)");
 
-    /** Pattern used to extract the column type name from a cast(col as type) */
+    /**
+     * Pattern used to extract the column type name from a cast(col as type). Only the first "cast("
+     * and the first " as " after it are tried, which is all a lazy match could use on one line, and
+     * the type is read in a single pass so a long column name cannot make find() backtrack.
+     */
     protected static final Pattern COLUMN_TYPECAST =
-            Pattern.compile("cast\\(.*?\\s+as\\s+(.*?)\\s*\\)");
+            Pattern.compile(
+                    "\\A(?>.*?cast\\()(?>.*?(?<!\\s)\\s+as\\s+)((?:\\s*+[^\\s)])*+)\\s*+\\)",
+                    Pattern.DOTALL);
 
     /**
      * Pattern used to extract the precision and scale from column meta returned by the JDBC driver.
+     * Starts only at the first '(' of a line, the one a lazy leading .* settles on, so find() does
+     * not retry it from every offset.
      */
-    protected static final Pattern COLUMN_PRECISION = Pattern.compile(".*?\\((.*?)\\)");
+    protected static final Pattern COLUMN_PRECISION =
+            Pattern.compile("(?m)^(?:(?!\\().)*+\\((.*?)\\)");
 
-    // we do not need to check the RS is open, only that colsMeta
-    // is not null, done with checkCol(int).
+    // we do not need to check the RS is open, only that columnCount
+    // is set, done with checkCol(int).
 
     /** @see java.sql.ResultSet#getMetaData() */
     public ResultSetMetaData getMetaData() {
@@ -600,7 +622,7 @@ public abstract class JDBC3ResultSet extends CoreResultSet {
     /** @see java.sql.ResultSetMetaData#getColumnCount() */
     public int getColumnCount() throws SQLException {
         checkCol(1);
-        return colsMeta.length;
+        return columnCount;
     }
 
     /** @see java.sql.ResultSetMetaData#getColumnDisplaySize(int) */
@@ -968,6 +990,14 @@ public abstract class JDBC3ResultSet extends CoreResultSet {
 
     private long safeGetLongCol(int col) throws SQLException {
         return stmt.pointer.safeRunLong((db, ptr) -> db.column_long(ptr, markCol(col)));
+    }
+
+    /**
+     * SQLite stores every integer as 64 bits and sqlite3_column_int simply casts it, so the
+     * narrower getters read the value as a long and refuse anything that does not fit.
+     */
+    private static SQLException outOfRange(long value, String type) {
+        return new SQLException("Bad value for type " + type + " : " + value + " is out of range");
     }
 
     private double safeGetDoubleCol(int col) throws SQLException {

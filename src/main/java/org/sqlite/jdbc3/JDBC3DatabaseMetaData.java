@@ -841,10 +841,11 @@ public abstract class JDBC3DatabaseMetaData extends CoreDatabaseMetaData {
         return getColumnPrivileges.executeQuery();
     }
 
-    // Column type patterns
-    protected static final Pattern TYPE_INTEGER = Pattern.compile(".*(INT|BOOL).*");
-    protected static final Pattern TYPE_VARCHAR = Pattern.compile(".*(CHAR|CLOB|TEXT|BLOB).*");
-    protected static final Pattern TYPE_FLOAT = Pattern.compile(".*(REAL|FLOA|DOUB|DEC|NUM).*");
+    // Column type patterns, matched with find(). A leading .* was retried from every offset, which
+    // is quadratic in the length of the declared type, and the keyword alone finds the same types.
+    protected static final Pattern TYPE_INTEGER = Pattern.compile("INT|BOOL");
+    protected static final Pattern TYPE_VARCHAR = Pattern.compile("CHAR|CLOB|TEXT|BLOB");
+    protected static final Pattern TYPE_FLOAT = Pattern.compile("REAL|FLOA|DOUB|DEC|NUM");
 
     /**
      * @see java.sql.DatabaseMetaData#getColumns(java.lang.String, java.lang.String,
@@ -1709,7 +1710,10 @@ public abstract class JDBC3DatabaseMetaData extends CoreDatabaseMetaData {
         sql.append("    UNION ALL").append("\n");
         sql.append("    SELECT").append("\n");
         sql.append("      NAME,").append("\n");
-        sql.append("      UPPER(TYPE) AS TYPE").append("\n");
+        // Virtual tables have no root b-tree page; inspecting the schema does not load the module.
+        sql.append("      CASE WHEN TYPE = 'table' AND COALESCE(ROOTPAGE, 0) = 0")
+                .append(" THEN 'VIRTUAL TABLE' ELSE UPPER(TYPE) END AS TYPE")
+                .append("\n");
         sql.append("    FROM").append("\n");
         sql.append("      sqlite_schema").append("\n");
         sql.append("    WHERE").append("\n");
@@ -1761,7 +1765,9 @@ public abstract class JDBC3DatabaseMetaData extends CoreDatabaseMetaData {
                         + "UNION "
                         + "SELECT 'SYSTEM TABLE' AS TABLE_TYPE "
                         + "UNION "
-                        + "SELECT 'GLOBAL TEMPORARY' AS TABLE_TYPE;";
+                        + "SELECT 'GLOBAL TEMPORARY' AS TABLE_TYPE "
+                        + "UNION "
+                        + "SELECT 'VIRTUAL TABLE' AS TABLE_TYPE;";
 
         if (getTableTypes == null) {
             getTableTypes = conn.prepareStatement(sql);
@@ -1953,15 +1959,20 @@ public abstract class JDBC3DatabaseMetaData extends CoreDatabaseMetaData {
 
     // inner classes
 
+    // Anchored with \A so find() does not retry the leading .* from every offset. The constraint
+    // name may not span another CONSTRAINT, which the greedy .* rules out anyway. Both keep the
+    // same matches while avoiding cubic backtracking on long DDL.
+
     /** Pattern used to extract column order for an unnamed primary key. */
     protected static final Pattern PK_UNNAMED_PATTERN =
             Pattern.compile(
-                    ".*PRIMARY\\s+KEY\\s*\\((.*?)\\).*", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+                    "\\A.*PRIMARY\\s+KEY\\s*\\((.*?)\\).*",
+                    Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
     /** Pattern used to extract a named primary key. */
     protected static final Pattern PK_NAMED_PATTERN =
             Pattern.compile(
-                    ".*CONSTRAINT\\s*(.*?)\\s*PRIMARY\\s+KEY\\s*\\((.*?)\\).*",
+                    "\\A.*CONSTRAINT\\s*((?:(?!CONSTRAINT).)*?)\\s*PRIMARY\\s+KEY\\s*\\((.*?)\\).*",
                     Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
     /** Parses the sqlite_schema table for a table's primary key */
@@ -2004,12 +2015,17 @@ public abstract class JDBC3DatabaseMetaData extends CoreDatabaseMetaData {
 
                 if (!rs.next()) throw new SQLException("Table not found: '" + table + "'");
 
-                Matcher matcher = PK_NAMED_PATTERN.matcher(rs.getString(1));
+                // both patterns need a ')' after PRIMARY KEY, so nothing past the last one can
+                // be part of a match
+                String sql = rs.getString(1);
+                sql = sql.substring(0, sql.lastIndexOf(')') + 1);
+
+                Matcher matcher = PK_NAMED_PATTERN.matcher(sql);
                 if (matcher.find()) {
                     pkName = unquoteIdentifier(escape(matcher.group(1)));
                     pkColumns = matcher.group(2).split(",");
                 } else {
-                    matcher = PK_UNNAMED_PATTERN.matcher(rs.getString(1));
+                    matcher = PK_UNNAMED_PATTERN.matcher(sql);
                     if (matcher.find()) {
                         pkColumns = matcher.group(1).split(",");
                     }

@@ -154,7 +154,10 @@ SQLITE_EXTENSION_INIT1
 
 /*
 ** Simple binary tree implementation to use in median, mode and quartile calculations
-** Tree is not necessarily balanced. That would require something like red&black trees of AVL
+** The tree is kept balanced as a treap: every node gets a random priority and is
+** rotated above its parent when its priority is higher. Without that, values that
+** arrive in sorted order build a tree as deep as the number of rows, and the
+** recursive insert, iterate and destroy below overflow the stack.
 */
 
 typedef int(*cmp_func)(const void *, const void *);
@@ -165,6 +168,7 @@ typedef struct node{
   struct node *r;
   void* data;
   sqlite_int64 count;
+  unsigned int prio;
 } node;
 
 typedef struct map{
@@ -286,9 +290,12 @@ static const int utf_mask[] = {
   xtra = xtra_utf8_bytes[c];                           \
   switch( xtra ){                                      \
     case 4: c = (int)0xFFFD; break;                    \
-    case 3: c = (c<<6) + *(zIn)++;                     \
-    case 2: c = (c<<6) + *(zIn)++;                     \
-    case 1: c = (c<<6) + *(zIn)++;                     \
+    case 3: if((*(zIn)&0xc0)!=0x80){c=0xFFFD;break;}   \
+            c = (c<<6) + *(zIn)++;                     \
+    case 2: if((*(zIn)&0xc0)!=0x80){c=0xFFFD;break;}   \
+            c = (c<<6) + *(zIn)++;                     \
+    case 1: if((*(zIn)&0xc0)!=0x80){c=0xFFFD;break;}   \
+            c = (c<<6) + *(zIn)++;                     \
     c -= xtra_utf8_bits[xtra];                         \
     if( (utf_mask[xtra]&c)==0                          \
         || (c&0xFFFFF800)==0xD800                      \
@@ -311,9 +318,10 @@ static int sqlite3ReadUtf8(const unsigned char *z){
 /*
 ** X is a pointer to the first byte of a UTF-8 character.  Increment
 ** X so that it points to the next character.  This only works right
-** if X points to a well-formed UTF-8 string.
+** if X points to a well-formed UTF-8 string.  X is left alone when it
+** already points to the terminating nul.
 */
-#define sqliteNextChar(X)  while( (0xc0&*++(X))==0x80 ){}
+#define sqliteNextChar(X)  while( *(X) && (0xc0&*++(X))==0x80 ){}
 #define sqliteCharVal(X)   sqlite3ReadUtf8(X)
 
 /*
@@ -348,6 +356,36 @@ static void name(sqlite3_context *context, int argc, sqlite3_value **argv){\
         sqlite3_result_double(context, val);\
       } else {\
         sqlite3_result_error(context, strerror(errno), errno);\
+      }\
+      break;\
+    }\
+  }\
+}\
+
+/*
+** Like GEN_MATH_WRAP_DOUBLE_1, but returns the reciprocal of function(rVal)
+** (eg: cot is 1/tan). SQLite defines division by zero as NULL, so a zero
+** denominator yields NULL here too instead of an IEEE infinity.
+*/
+#define GEN_MATH_WRAP_RECIPROCAL_1(name, function) \
+static void name(sqlite3_context *context, int argc, sqlite3_value **argv){\
+  double rVal = 0.0, val;\
+  assert( argc==1 );\
+  switch( sqlite3_value_type(argv[0]) ){\
+    case SQLITE_NULL: {\
+      sqlite3_result_null(context);\
+      break;\
+    }\
+    default: {\
+      rVal = sqlite3_value_double(argv[0]);\
+      errno = 0;\
+      val = function(rVal);\
+      if (errno != 0) {\
+        sqlite3_result_error(context, strerror(errno), errno);\
+      } else if (val == 0.0) {\
+        sqlite3_result_null(context);\
+      } else {\
+        sqlite3_result_double(context, 1.0/val);\
       }\
       break;\
     }\
@@ -404,24 +442,16 @@ static double atanh(double x){
 GEN_MATH_WRAP_DOUBLE_1(atanhFunc, atanh)
 #endif
 
-/*
-** math.h doesn't require cot (cotangent) so it's defined here
-*/
-static double cot(double x){
-  return 1.0/tan(x);
-}
-
 #ifndef SQLITE_ENABLE_MATH_FUNCTIONS
 GEN_MATH_WRAP_DOUBLE_1(sinFunc, sin)
 GEN_MATH_WRAP_DOUBLE_1(cosFunc, cos)
 GEN_MATH_WRAP_DOUBLE_1(tanFunc, tan)
 #endif
 
-GEN_MATH_WRAP_DOUBLE_1(cotFunc, cot)
-
-static double coth(double x){
-  return 1.0/tanh(x);
-}
+/*
+** math.h doesn't require cot (cotangent) so it's defined here as 1/tan
+*/
+GEN_MATH_WRAP_RECIPROCAL_1(cotFunc, tan)
 
 /*
 ** Many systems don't have hyperbolic trigonometric functions so this will emulate
@@ -457,7 +487,8 @@ static double tanh(double x){
 GEN_MATH_WRAP_DOUBLE_1(tanhFunc, tanh)
 #endif
 
-GEN_MATH_WRAP_DOUBLE_1(cothFunc, coth)
+/* coth is 1/tanh */
+GEN_MATH_WRAP_RECIPROCAL_1(cothFunc, tanh)
 
 /*
 ** Some systems lack log in base 10. This will emulate it
@@ -521,11 +552,16 @@ static void piFunc(sqlite3_context *context, int argc, sqlite3_value **argv){
 static void squareFunc(sqlite3_context *context, int argc, sqlite3_value **argv){
   i64 iVal = 0;
   double rVal = 0.0;
-  assert( argc==2 );
+  assert( argc==1 );
   switch( sqlite3_value_type(argv[0]) ){
     case SQLITE_INTEGER: {
       iVal = sqlite3_value_int64(argv[0]);
-      sqlite3_result_int64(context, iVal*iVal);
+      if( iVal >= -3037000499LL && iVal <= 3037000499LL ){
+        sqlite3_result_int64(context, iVal*iVal);
+      } else {
+        rVal = (double)iVal;
+        sqlite3_result_double(context, rVal*rVal);
+      }
       break;
     }
     case SQLITE_NULL: {
@@ -973,13 +1009,13 @@ static void strfilterFunc(sqlite3_context *context, int argc, sqlite3_value **ar
       while( (c2=sqliteCharVal((unsigned char *)z21))!=0 && c2!=c1 ){
         sqliteNextChar(z21);
       }
+      z22=z1;
+      sqliteNextChar(z22);
       if( c2!=0){
-        z22=z21;
-        sqliteNextChar(z22);
-        strncpy(zot, z21, z22-z21);
-        zot+=z22-z21;
+        strncpy(zot, z1, z22-z1);
+        zot+=z22-z1;
       }
-      sqliteNextChar(z1);
+      z1=z22;
     }
     *zot = '\0';
 
@@ -1143,6 +1179,8 @@ static void rightFunc(sqlite3_context *context, int argc, sqlite3_value **argv){
   ze = zt;
   zt = z;
 
+  if(l<0)
+    l=0;
   cc=c-l;
   if(cc<0)
     cc=0;
@@ -1475,7 +1513,7 @@ static void modeIterate(void* e, i64 c, void* pp){
   ModeCtx *p = (ModeCtx*)pp;
   
   if( 0==p->is_double ){
-    ei = *(int*)(e);
+    ei = *(i64*)(e);
 
 	if( p->mcnt==c ){
       ++p->mn;
@@ -1523,7 +1561,7 @@ static void medianIterate(void* e, i64 c, void* pp){
     if( ir >= iR ){
     ++p->mn;
       if( 0==p->is_double ){
-        ei = *(int*)(e);
+        ei = *(i64*)(e);
         p->riM += ei;
       }else{
         ed = *(double*)(e);
@@ -1623,7 +1661,7 @@ static void stdevFinalize(sqlite3_context *context){
   if( p && p->cnt>1 ){
     sqlite3_result_double(context, sqrt(p->rS/(p->cnt-1)));
   }else{
-    sqlite3_result_double(context, 0.0);
+    sqlite3_result_null(context);
   }
 }
 
@@ -1636,7 +1674,7 @@ static void varianceFinalize(sqlite3_context *context){
   if( p && p->cnt>1 ){
     sqlite3_result_double(context, p->rS/(p->cnt-1));
   }else{
-    sqlite3_result_double(context, 0.0);
+    sqlite3_result_null(context);
   }
 }
 
@@ -1889,6 +1927,7 @@ void node_insert(node** n, cmp_func cmp, void *e){
     nn = (node*)xcalloc(1,sizeof(node), "for node");
     nn->data = e;
     nn->count = 1;
+    sqlite3_randomness(sizeof(nn->prio), &nn->prio);
     *n=nn;
   }else{
     c=cmp((*n)->data,e);
@@ -1898,8 +1937,20 @@ void node_insert(node** n, cmp_func cmp, void *e){
     }else if(c>0){
       /* put it right here */
       node_insert(&((*n)->l), cmp, e);
+      if( (*n)->l->prio > (*n)->prio ){
+        nn = (*n)->l;
+        (*n)->l = nn->r;
+        nn->r = *n;
+        *n = nn;
+      }
     }else{
       node_insert(&((*n)->r), cmp, e);
+      if( (*n)->r->prio > (*n)->prio ){
+        nn = (*n)->r;
+        (*n)->r = nn->l;
+        nn->l = *n;
+        *n = nn;
+      }
     }
   }
 }

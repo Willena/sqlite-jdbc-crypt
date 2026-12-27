@@ -21,6 +21,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.DisabledInNativeImage;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -130,7 +131,59 @@ public class DBMetaDataTest {
         assertThat(rs.getString("TABLE_TYPE")).isEqualTo("TABLE");
         assertThat(rs.next()).isTrue();
         assertThat(rs.getString("TABLE_TYPE")).isEqualTo("VIEW");
+        assertThat(rs.next()).isTrue();
+        assertThat(rs.getString("TABLE_TYPE")).isEqualTo("VIRTUAL TABLE");
         assertThat(rs.next()).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "CREATE VIRTUAL TABLE searchdocs USING fts5(content)",
+                "create virtual table searchdocs using fts5(content)",
+                "CREATE /* comment */ VIRTUAL\nTABLE searchdocs USING fts5(content)"
+            })
+    public void getVirtualTables(String createSql) throws SQLException {
+        stat.execute(createSql);
+        stat.execute("insert into searchdocs values ('searchable text')");
+
+        try (ResultSet rs = meta.getTables(null, null, "searchdocs", null)) {
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getString("TABLE_NAME")).isEqualTo("searchdocs");
+            assertThat(rs.getString("TABLE_TYPE")).isEqualTo("VIRTUAL TABLE");
+            assertThat(rs.next()).isFalse();
+        }
+        try (ResultSet rs =
+                meta.getTables(null, null, "searchdocs", new String[] {"virtual table"})) {
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getString("TABLE_NAME")).isEqualTo("searchdocs");
+            assertThat(rs.next()).isFalse();
+        }
+        try (ResultSet rs = meta.getTables(null, null, "searchdocs", new String[] {"TABLE"})) {
+            assertThat(rs.next()).isFalse();
+        }
+    }
+
+    @Test
+    public void virtualTableMetadataPreservesOtherTypes() throws SQLException {
+        stat.execute("create virtual table searchdocs using fts5(content)");
+        stat.execute("create table withoutrowid (id integer primary key) without rowid");
+        stat.execute("create temp table temporarytable (id integer)");
+
+        Map<String, String> types = new HashMap<>();
+        try (ResultSet rs = meta.getTables(null, null, null, null)) {
+            while (rs.next()) {
+                types.put(rs.getString("TABLE_NAME"), rs.getString("TABLE_TYPE"));
+            }
+        }
+        assertThat(types)
+                .containsEntry("searchdocs", "VIRTUAL TABLE")
+                .containsEntry("searchdocs_data", "TABLE")
+                .containsEntry("withoutrowid", "TABLE")
+                .containsEntry("test", "TABLE")
+                .containsEntry("testView", "VIEW")
+                .containsEntry("temporarytable", "GLOBAL TEMPORARY")
+                .containsEntry("sqlite_schema", "SYSTEM TABLE");
     }
 
     @Test
@@ -567,6 +620,21 @@ public class DBMetaDataTest {
         assertThat(rs.getString("TYPE_NAME")).isEqualTo("DECIMAL");
         assertThat(rs.getString("COLUMN_SIZE")).isEqualTo("10");
         assertThat(rs.getString("DECIMAL_DIGITS")).isEqualTo("0");
+        assertThat(rs.next()).isFalse();
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void getColumnsWithLongDeclaredType() throws SQLException {
+        StringBuilder type = new StringBuilder();
+        for (int i = 0; i < 50000; i++) {
+            type.append('x');
+        }
+        stat.executeUpdate("create table longtype (c " + type + ")");
+
+        ResultSet rs = meta.getColumns(null, null, "longtype", "%");
+        assertThat(rs.next()).isTrue();
+        assertThat(rs.getInt("DATA_TYPE")).isEqualTo(Types.VARCHAR);
         assertThat(rs.next()).isFalse();
     }
 
@@ -1539,6 +1607,18 @@ public class DBMetaDataTest {
         assertPrimaryKey(meta, "Pk13", "NamedPk", "Col3", "Col2");
         assertPrimaryKey(meta, "Pk14", null, "Col3");
         assertPrimaryKey(meta, "Pk15", null, "Col3", "Col2");
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void getPrimaryKeysWithManyCheckConstraints() throws Exception {
+        StringBuilder sql = new StringBuilder("create table manychecks (a integer primary key, b");
+        for (int i = 0; i < 400; i++) {
+            sql.append(", constraint c").append(i).append(" check (b > ").append(i).append(")");
+        }
+        stat.executeUpdate(sql.append(");").toString());
+
+        assertPrimaryKey(meta, "manychecks", null, "a");
     }
 
     private void assertPrimaryKey(

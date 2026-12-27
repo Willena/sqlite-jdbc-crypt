@@ -1,5 +1,5 @@
 = SQLite JDBC Driver
-:project-version: 3.53.2.0
+:project-version: 3.53.4.0
 
 image:https://img.shields.io/github/actions/workflow/status/willena/sqlite-jdbc-crypt/ci.yml?branch=master[GitHub Workflow Status (branch),link=https://github.com/willena/sqlite-jdbc/actions/workflows/ci.yml?query=branch%3Amaster]
 image:https://maven-badges.herokuapp.com/maven-central/io.github.willena/sqlite-jdbc/badge.svg[Maven Central,link=https://maven-badges.herokuapp.com/maven-central/io.github.willena/sqlite-jdbc/]
@@ -102,6 +102,9 @@ types of native SQLite libraries (`sqlitejdbc.dll`, `sqlitejdbc.dylib`, `sqlitej
 each of them is compiled for Windows, macOS and Linux. An appropriate native library
 file is automatically extracted into your OS's temporary folder, when your program
 loads `org.sqlite.JDBC` driver.
+
+The bundled native library compiles official SQLite extensions such as FTS5, R*Tree, and JSON in.
+See link:USAGE.md#compiled-sqlite-extensions[USAGE.md] for the full list, and for what is not included.
 
 === Supported Operating Systems
 

@@ -242,6 +242,13 @@ static void sethandle(JNIEnv *env, jobject nativeDB, sqlite3 * ref)
     (*env)->SetLongField(env, nativeDB, dbpointer, fromref(ref));
 }
 
+// interrupt() does not take the NativeDB lock, so that it can stop a statement that is running.
+// This mutex keeps it from reading the handle while _close() takes it away to free it.
+static sqlite3_mutex * interrupt_mutex(void)
+{
+    return sqlite3_mutex_alloc(SQLITE_MUTEX_STATIC_APP1);
+}
+
 struct BusyHandlerContext {
     JavaVM * vm;
     jobject obj;
@@ -367,8 +374,9 @@ static jobject* get_initialized_udf_context(sqlite3_context *context) {
         struct UDFData *udf = (struct UDFData*)sqlite3_user_data(context);
         (*udf->vm)->AttachCurrentThread(udf->vm, (void **)&env, 0);
 
-        *func = (*env)->CallObjectMethod(env, udf->func, aclone);
-        *func = (*env)->NewGlobalRef(env, *func);
+        jobject clone = (*env)->CallObjectMethod(env, udf->func, aclone);
+        *func = (*env)->NewGlobalRef(env, clone);
+        (*env)->DeleteLocalRef(env, clone);
     }
     return func;
 }
@@ -439,7 +447,13 @@ int xCompare(void* context, int len1, const void* str1, int len2, const void* st
     jstring jstr1 = (*env)->NewString(env, str1, len1 / 2);
     jstring jstr2 = (*env)->NewString(env, str2, len2 / 2);
 
-    return (*env)->CallIntMethod(env, coll->func, mth_compare, jstr1, jstr2);
+    // xCompare runs inside a native call such as step(), so local references are only released
+    // when that call returns. Delete them here, otherwise every compared string stays reachable
+    // until the whole sort is done.
+    int ret = (*env)->CallIntMethod(env, coll->func, mth_compare, jstr1, jstr2);
+    (*env)->DeleteLocalRef(env, jstr1);
+    (*env)->DeleteLocalRef(env, jstr2);
+    return ret;
 }
 
 
@@ -585,7 +599,6 @@ JNIEXPORT void JNICALL Java_org_sqlite_core_NativeDB__1open_1utf8(
     db = gethandle(env, this);
     if (db) {
         throwex_msg(env, "DB already open");
-        sqlite3_close(db);
         return;
     }
 
@@ -616,14 +629,20 @@ JNIEXPORT void JNICALL Java_org_sqlite_core_NativeDB__1open_1utf8(
 
 JNIEXPORT void JNICALL Java_org_sqlite_core_NativeDB_interrupt(JNIEnv *env, jobject this)
 {
-    sqlite3 *db = gethandle(env, this);
+    sqlite3 *db;
+
+    sqlite3_mutex_enter(interrupt_mutex());
+    db = gethandle(env, this);
+    if (db)
+    {
+        sqlite3_interrupt(db);
+    }
+    sqlite3_mutex_leave(interrupt_mutex());
+
     if (!db)
     {
         throwex_db_closed(env);
-        return;
     }
-
-    sqlite3_interrupt(db);
 }
 
 JNIEXPORT void JNICALL Java_org_sqlite_core_NativeDB_busy_1timeout(
@@ -1494,6 +1513,7 @@ JNIEXPORT jobjectArray JNICALL Java_org_sqlite_core_NativeDB_column_1metadata(
 
         (*env)->SetBooleanArrayRegion(env, colData, 0, 3, colDataRaw);
         (*env)->SetObjectArrayElement(env, array, i, colData);
+        (*env)->DeleteLocalRef(env, colData);
     }
 
     free(colDataRaw);
@@ -1688,7 +1708,7 @@ JNIEXPORT jint JNICALL Java_org_sqlite_core_NativeDB_restore(
       /* Release resources allocated by backup_init(). */
       (void)sqlite3_backup_finish(pBackup);
     }
-    rc = sqlite3_errcode(pFile);
+    rc = sqlite3_errcode(pDb);
   }
 
   /* Close the database connection opened on database file zFilename
@@ -1876,11 +1896,19 @@ JNIEXPORT void JNICALL Java_org_sqlite_core_NativeDB__1close(
         clear_commit_listener(env, nativeDB, db);
         clear_update_listener(env, nativeDB);
 
+        // Clear the handle before sqlite3_close() frees the connection, so that a concurrent
+        // interrupt() is either done with it or no longer finds it
+        sqlite3_mutex_enter(interrupt_mutex());
+        sethandle(env, nativeDB, 0);
+        sqlite3_mutex_leave(interrupt_mutex());
+
         if (sqlite3_close(db) != SQLITE_OK)
         {
+            // The connection is still open, throwex() reads its error message through the handle
+            sethandle(env, nativeDB, db);
             throwex(env, nativeDB);
+            sethandle(env, nativeDB, 0);
         }
-        sethandle(env, nativeDB, 0);
     }
 }
 
@@ -1920,7 +1948,7 @@ JNIEXPORT jbyteArray JNICALL Java_org_sqlite_core_NativeDB_serialize(JNIEnv *env
       if (jbuff_pointer!=NULL)
       {
          memcpy(jbuff_pointer, buff, size);
-         (*env)->ReleasePrimitiveArrayCritical(env, jbuff, buff, 0);
+         (*env)->ReleasePrimitiveArrayCritical(env, jbuff, jbuff_pointer, 0);
       }
       else
       {
