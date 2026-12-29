@@ -206,7 +206,7 @@ FreeBSD-x86_64_SQLITE_FLAGS  :=
 
 FreeBSD-aarch64_CC        := $(CROSS_PREFIX)clang
 FreeBSD-aarch64_STRIP     := $(CROSS_PREFIX)strip
-FreeBSD-aarch64_CCFLAGS   := -I$(JAVA_HOME)/include -Ilib/inc_linux -Os -fPIC -fvisibility=hidden
+FreeBSD-aarch64_CCFLAGS   := -I$(JAVA_HOME)/include -Ilib/inc_linux -Os -fPIC -fvisibility=hidden -march=armv8-a+crypto
 FreeBSD-aarch64_LINKFLAGS := -shared
 FreeBSD-aarch64_LIBNAME   := libsqlitejdbc.so
 FreeBSD-aarch64_SQLITE_FLAGS  :=
@@ -283,7 +283,7 @@ Windows-armv7_SQLITE_FLAGS :=
 
 Windows-aarch64_CC           := $(CROSS_PREFIX)clang
 Windows-aarch64_STRIP        := $(CROSS_PREFIX)strip
-Windows-aarch64_CCFLAGS      := -D_JNI_IMPLEMENTATION_ -Ilib/inc_win -Os
+Windows-aarch64_CCFLAGS      := -D_JNI_IMPLEMENTATION_ -Ilib/inc_win -Os -march=armv8-a+crypto
 Windows-aarch64_LINKFLAGS    := -Wl,--kill-at -shared -static-libgcc
 Windows-aarch64_LIBNAME      := sqlitejdbc.dll
 Windows-aarch64_SQLITE_FLAGS :=
